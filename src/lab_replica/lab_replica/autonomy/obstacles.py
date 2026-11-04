@@ -26,6 +26,18 @@ class Obstacle:
     z_top: float
     support: str           # 'table' or 'basket'
     unseen: bool = False   # mostly cells the camera did not see (bounded by its rays)
+    patch: int = 0         # DepthWorld.blobs(): the patch of cells it is a layer of
+    layer: int = 0         # ... and which layer (0: the whole patch, as high as it reaches up to the first)
+
+
+def patches(obstacles):
+    """One (obstacle, top) per patch of DepthWorld.blobs(), for logs and
+    pictures: its first layer (the whole patch) and the highest top of its
+    layers."""
+    top = {}
+    for o in obstacles:
+        top[o.patch] = max(top.get(o.patch, -np.inf), o.z_top)
+    return [(o, top[o.patch]) for o in obstacles if o.layer == 0]
 
 
 _ROBOT = {}

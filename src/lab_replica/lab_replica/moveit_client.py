@@ -13,7 +13,8 @@ mounting face. Pose goals and Cartesian paths are for that frame.
 
 The planning scene holds the table and the wall from the start (cell.yaml);
 more boxes (robot.collision.Box) and vertical cylinders (Cylinder) can be
-added with set_obstacles (they replace the previous ones).
+added with set_obstacles. They replace everything else in the scene, also
+what earlier runs left there: move_group outlives the runs that use it.
 
 All methods raise PlanError when MoveIt finds nothing.
 """
@@ -40,7 +41,8 @@ FINGER_LINKS = ["rg6_base_link", "left_inner_finger", "right_inner_finger", "lef
                 "right_outer_knuckle", "left_inner_knuckle", "right_inner_knuckle"]
 HELD_ID = "held_item"
 SERVICES = ("/plan_kinematic_path", "/compute_cartesian_path", "/compute_ik", "/apply_planning_scene",
-            "/check_state_validity")
+            "/check_state_validity", "/get_planning_scene")
+STATIC = ("table", "wall")
 
 
 def _pose_msg(T):
@@ -103,8 +105,8 @@ class MoveIt:
     with spin_once, like the rest of the executive)."""
 
     def __init__(self, node, cell=None, log=print, planning_time=5.0, attempts=3):
-        from moveit_msgs.srv import (ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPositionIK,
-                                     GetStateValidity)
+        from moveit_msgs.srv import (ApplyPlanningScene, GetCartesianPath, GetMotionPlan, GetPlanningScene,
+                                     GetPositionIK, GetStateValidity)
         self.node = node
         self.log = log
         self.cell = cell or config.load_cell()
@@ -116,6 +118,7 @@ class MoveIt:
             "ik": node.create_client(GetPositionIK, "/compute_ik"),
             "scene": node.create_client(ApplyPlanningScene, "/apply_planning_scene"),
             "valid": node.create_client(GetStateValidity, "/check_state_validity"),
+            "get_scene": node.create_client(GetPlanningScene, "/get_planning_scene"),
         }
         self.obstacles = []          # names of the boxes added with set_obstacles
         self.process = None          # move_group started by start()
@@ -186,13 +189,24 @@ class MoveIt:
         if not r.success:
             raise PlanError("MoveIt did not accept the planning scene")
 
+    def world_names(self):
+        """The names of the objects in move_group's planning scene now."""
+        from moveit_msgs.msg import PlanningSceneComponents
+        from moveit_msgs.srv import GetPlanningScene
+        req = GetPlanningScene.Request()
+        req.components.components = PlanningSceneComponents.WORLD_OBJECT_NAMES
+        return [o.id for o in self._call("get_scene", req).scene.world.collision_objects]
+
     def reset_scene(self):
         """Only the table and the wall."""
-        self._apply(world=static_boxes(self.cell), remove=self.obstacles)
+        self._apply(world=static_boxes(self.cell),
+                    remove=[n for n in self.world_names() if n not in STATIC])
         self.obstacles = []
 
     def set_obstacles(self, boxes):
-        """Replace the obstacles added before by `boxes` (Box or Cylinder, world frame)."""
+        """Make `boxes` (Box or Cylinder, world frame) the only obstacles
+        besides the table and the wall: whatever else is in the scene goes,
+        whoever added it."""
         import copy
         named = []
         for k, b in enumerate(boxes):
@@ -201,7 +215,7 @@ class MoveIt:
             named.append(b)
         boxes = named
         names = [b.name for b in boxes]
-        self._apply(world=boxes, remove=[n for n in self.obstacles if n not in names])
+        self._apply(world=boxes, remove=[n for n in self.world_names() if n not in names and n not in STATIC])
         self.obstacles = names
 
     # ---- robot states -----------------------------------------------------------------

@@ -10,6 +10,23 @@ So the planner keeps clear of what the depth camera actually measured:
     point; a cell with one point that has no occupied neighbour is taken as
     a stray depth pixel). Each cell is a
     column from the table (or the basket floor) up to that top.
+  * A point one view measured is dropped when another view saw through
+    it: that view's ray to the point went on and ended farther away (on
+    the table behind it), so the space there is empty. The stereo camera
+    smears depth past an item's far edge seen at a slant (the dark cup from
+    the survey view, 2026-11-03: a 9 cm "obstacle" beside it that the view
+    from above showed was bare table). Only a clear look counts: every
+    pixel within CARVE_MARGIN of the ray in that view's image must have
+    measured farther, and a pixel without depth never counts as clear.
+    And a recognised item's own points are never dropped (within
+    ITEM_ATTACH of its fitted outline, or under its mask), nor the
+    basket's (within CARVE_MARGIN outside its rim: on 2026-11-04 the close
+    view saw its rim 2-2.4 cm beyond where the basket was estimated, the
+    survey view saw table there): a view from
+    above looks into a cup or a mug and sees its floor, where another view
+    saw its wall (the real frames of 2026-11-02 lost 11 cm of the cup that
+    way), and the views' poses disagree by a centimetre or two. A smear
+    within ITEM_ATTACH of an item becomes part of the item.
   * Cells nobody saw (behind a tall item, in the camera's blind spots, holes
     in the depth) are filled conservatively: anything may be there up to the
     lowest height at which a camera ray passed through the cell's column
@@ -26,16 +43,22 @@ So the planner keeps clear of what the depth camera actually measured:
     the depth, and so is the unseen space just outside the basket that is
     lower than its rim (its shadow); the basket is the one modelled obstacle
     (with the table).
-  * Unseen cells that only the robot hid from the camera (the ray to the
-    cell ends on the arm, and in no frame on anything else) are not
-    obstacles either: that is space the robot itself stands in or next to
-    (the shoulder, beside the base), and MoveIt keeps the robot clear of
-    itself with its URDF. Bounded like the other unseen cells, such a cell
-    would enclose the shoulder, which stays there whatever the arm does
-    (it turns only with the base joint), and every configuration would
-    collide with it. Assumed for now (2026-11-01): no item stands hidden
-    behind the robot. Views that see past the arm (active perception)
-    would lift that assumption.
+  * What only the robot hid from the camera is not an obstacle either:
+    that is space the robot itself stands in or next to (the shoulder,
+    beside the base), and MoveIt keeps the robot clear of itself with its
+    URDF. Bounded like the other unseen cells, it would enclose the
+    shoulder, which stays there whatever the arm does (it turns only with
+    the base joint), and every configuration would collide with it. So in
+    an unseen column, a height counts as empty when a ray to it ends on
+    the robot (in some frame, and on nothing else in any frame), as it
+    does when a ray passes through it: the column is bounded by what is not
+    the robot. A ray "ends on the robot" at a depth pixel near the
+    robot's surface at that frame's joints (6 cm: the real shoulder is
+    seen up to 5 cm off the model), or at a pixel without depth
+    next to one (the stereo camera's shadow beside the arm, which in
+    simulation it does not have). Assumed for now (2026-11-01): no item
+    stands hidden behind the robot. Views that see past the arm (active
+    perception) would lift that assumption.
 
 The cells are also labelled with the item they belong to: the pixels of the
 item's SAM 3 mask, grown by a centimetre, plus the seen occupied cells
@@ -63,6 +86,8 @@ CELL = 0.0025           # [m]
 MIN_HEIGHT = 0.010      # a cell is occupied this much above its support (depth noise below)
 STRIDE = 1              # depth pixels used (1: all)
 FREE_EPS = 0.010        # a point this much in front of the measured surface is empty space
+CARVE_MARGIN = 0.03     # another view sees through a point only if it measured farther all around it (in its image;
+                        # the views' poses disagree by up to 2 cm: the basket's rim, 2026-11-04)
 LEVEL_STEP = 0.010      # vertical resolution of the unseen-cell bound
 SMALL_HOLE = 48         # unseen patches up to this many cells (3 cm^2) take their neighbours' height
 ITEM_GROW = 0.010       # an item's cells: its mask grown by this ...
@@ -71,7 +96,9 @@ ITEM_SHADOW = 0.015     # ... plus unseen cells within this of it, no higher tha
 HELD_ENVELOPE = 0.010   # the held item's box grown by this was empty but for the item
 BASKET_SHADOW = 0.05    # unseen space this far outside the rim, below it, is the basket's shadow
 NEAR_BASE = 0.35        # near the base, points higher than the tallest item belong to the robot
-ROBOT_NEAR = 0.03       # a depth point this close to the robot's surface is the robot (remove_robot)
+ROBOT_NEAR = 0.06       # a ray ends on the robot at a depth point this near it (real shoulder: up to 5 cm off)
+ROBOT_SHADOW_PX = 15    # pixels without depth this near a robot pixel are its stereo shadow (~10 px seen at 640 x 360)
+LAYER = 0.05            # blobs(): an obstacle is split into layers this tall, each only as wide as what reaches it
 FLOOR = -1e3            # "nothing here" in the maps (instead of -inf, which cv2.dilate mishandles)
 
 
@@ -117,14 +144,11 @@ class DepthWorld:
         self.frames = [f for f in frames if f is not None]
         self.mask_erode_px = mask_erode_px
 
-        top = self._seen_tops(self.frames, robot_radius, held_box)
+        top = self._seen_tops(self.frames, robot_radius, held_box, self._item_cells(detections))
         seen = np.isfinite(top)
         H = np.where(seen & (top > self.support + MIN_HEIGHT), top, FLOOR)
         self.unseen = ~seen & ~self.keepout & ~self.wall
         H = self._fill_unseen(H, X, Y)
-        # Hidden from the camera by the robot alone: not an obstacle (the module doc).
-        self.robot_hidden = self._hidden_by_robot(X, Y)
-        self.carved &= ~self.robot_hidden
         if held_box is not None:
             H = self._below_held(H, held_box)
         if prior is not None and prior.H.shape == H.shape:
@@ -209,14 +233,37 @@ class DepthWorld:
                     P = P[~box.inside(P, 0.02)]
         return P
 
-    def _seen_tops(self, frames, robot_radius, held_box):
+    def _item_cells(self, detections):
+        """The cells whose points another view may not erase: within
+        ITEM_ATTACH of a detected item's fitted outline, or under its mask
+        grown by ITEM_GROW, or within CARVE_MARGIN outside the basket's rim."""
+        cells = np.zeros((self.ny, self.nx), np.uint8)
+        a = int(round(ITEM_ATTACH / CELL))
+        g = int(round(ITEM_GROW / CELL))
+        for it, d in detections.items():
+            p = d.estimate.placement
+            fp = np.zeros_like(cells)
+            cv2.fillConvexPoly(fp, self._cells(self.items[it].footprint_world(p.rest, p.x, p.y, p.yaw)), 1)
+            cells |= cv2.dilate(fp, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * a + 1, 2 * a + 1)))
+            m = self._mask_cells(d).astype(np.uint8)
+            cells |= cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
+        keep = cells > 0
+        if self.basket_xy is not None:
+            X, Y = self.centres()
+            keep |= np.hypot(X - self.basket_xy[0], Y - self.basket_xy[1]) <= self.basket.r_top + CARVE_MARGIN
+        return keep
+
+    def _seen_tops(self, frames, robot_radius, held_box, keep):
         """Per cell the second-highest point over all frames, or the only
         one (NaN: not seen); a lone point high above an empty neighbourhood
-        is dropped (a stray depth pixel)."""
+        is dropped (a stray depth pixel). Points another frame saw through
+        are dropped first, but for the cells in `keep` (_seen_through)."""
         top = np.full(self.ny * self.nx, -np.inf)
         single = np.zeros(self.ny * self.nx, bool)
-        for f in frames:
-            P = self._frame_points(f, robot_radius, held_box)
+        points = [self._frame_points(f, robot_radius, held_box) for f in frames]
+        if len(frames) > 1:
+            points = self._seen_through(frames, points, keep)
+        for P in points:
             ix, iy, ok = self.index(P[:, 0], P[:, 1])
             idx, z = (iy * self.nx + ix)[ok], P[ok, 2]
             if len(idx) == 0:
@@ -246,10 +293,42 @@ class DepthWorld:
         top[stray] = self.support[stray]
         return np.where(np.isfinite(top), top, np.nan)
 
+    def _seen_through(self, frames, points, keep):
+        """The points of each frame (points[i]: frames[i]) without those
+        above the table that another frame saw through (the module doc),
+        but for the points in the cells in `keep`."""
+        clear = []                       # per frame: the nearest depth within CARVE_MARGIN of each pixel
+        for g in frames:
+            d = np.where(np.isfinite(g.depth) & (g.depth > 0), g.depth, 0).astype(np.float32)
+            valid = d[d > 0]
+            r = int(math.ceil(CARVE_MARGIN * g.K[0, 0] / np.median(valid))) if valid.size else 0
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+            clear.append(cv2.erode(d, k, borderType=cv2.BORDER_CONSTANT, borderValue=0))
+        out = []
+        for i, P in enumerate(points):
+            ix, iy, ok = self.index(P[:, 0], P[:, 1])
+            above = ok & (P[:, 2] > self.support[iy, ix] + MIN_HEIGHT) & ~keep[iy, ix]
+            idx = np.nonzero(above)[0]
+            through = np.zeros(len(P), bool)
+            for j, g in enumerate(frames):
+                if j == i or len(idx) == 0:
+                    continue
+                uv, d = g.project(P[idx])
+                u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+                Hh, Ww = g.depth.shape
+                inside = (d > 0.05) & (u >= 0) & (u < Ww) & (v >= 0) & (v < Hh)
+                hit = np.zeros(len(idx), bool)
+                hit[inside] = clear[j][v[inside], u[inside]] > d[inside] + FREE_EPS
+                through[idx[hit]] = True
+            out.append(P[~through])
+        return out
+
     def _fill_unseen(self, H, X, Y):
         """Heights for the unseen cells: small holes take their seen
         neighbours' height; larger patches are bounded by the camera rays
-        that passed through their column."""
+        that passed through their column, or that ended on the robot in
+        front of it (the module doc). Sets self.carved (bounded by rays)
+        and self.robot_hidden (emptied only because the robot hid them)."""
         n, lab, stats, _ = cv2.connectedComponentsWithStats(self.unseen.astype(np.uint8), connectivity=8)
         small = np.zeros(H.shape, bool)
         for i in range(1, n):
@@ -260,16 +339,22 @@ class DepthWorld:
             H = np.where(small, near, H)
         big = self.unseen & ~small
         self.carved = np.zeros(H.shape, bool)
+        self.robot_hidden = np.zeros(H.shape, bool)
         if not big.any():
             return H
         iy, ix = np.nonzero(big)
         x, y = X[iy, ix], Y[iy, ix]
         z0 = self.support[iy, ix]
         levels = np.arange(MIN_HEIGHT, self.z_max - self.table_z + 1e-9, LEVEL_STEP)
-        # free[k, l]: some ray passed through column k at level l, in front of what it hit.
+        # At column k, level l: free, some ray passed through it in front of
+        # what it hit; robot, some ray ended on the robot in front of it (or
+        # at it); other, some ray ended on something else in front of it.
         free = np.zeros((len(ix), len(levels)), bool)
+        robot = np.zeros_like(free)
+        other = np.zeros_like(free)
         for f in self.frames:
             Hh, Ww = f.depth.shape
+            on_robot = self._robot_pixels(f)
             for k, dz in enumerate(levels):
                 P = np.c_[x, y, z0 + dz]
                 uv, d = f.project(P)
@@ -278,49 +363,41 @@ class DepthWorld:
                 meas = np.full(len(ix), np.nan)
                 meas[ok] = f.depth[v[ok], u[ok]]
                 with np.errstate(invalid="ignore"):
-                    free[:, k] |= meas > d + FREE_EPS
-        # Bound: the lowest level a ray has shown to be empty (nothing stands
-        # higher), none: max_item_height. Free at the lowest level: nothing there.
-        any_free = free.any(axis=1)
-        lowest = np.argmax(free, axis=1)
-        bound = np.where(any_free, z0 + levels[lowest], self.z_max + LEVEL_STEP)
+                    passed = meas > d + FREE_EPS
+                    front = meas < d - FREE_EPS
+                free[:, k] |= passed
+                if on_robot is None:
+                    other[:, k] |= front
+                    continue
+                r = np.zeros(len(ix), bool)
+                r[ok] = on_robot[v[ok], u[ok]]
+                robot[:, k] |= r & ~passed
+                other[:, k] |= front & ~r
+        # Bound: the lowest level shown empty (nothing stands higher), none:
+        # max_item_height. Empty at the lowest level: nothing there.
+        empty = free | (robot & ~other)
+        any_empty = empty.any(axis=1)
+        lowest = np.argmax(empty, axis=1)
+        clear = any_empty & (lowest == 0)
         H = H.copy()
-        H[iy, ix] = np.where(any_free & (lowest == 0), FLOOR, bound)
-        self.carved[iy, ix] = ~(any_free & (lowest == 0))
+        H[iy, ix] = np.where(clear, FLOOR, np.where(any_empty, z0 + levels[lowest], self.z_max + LEVEL_STEP))
+        self.carved[iy, ix] = ~clear
+        self.robot_hidden[iy, ix] = clear & ~free[:, 0]
         return H
 
-    def _hidden_by_robot(self, X, Y):
-        """The unseen (carved) cells that only the robot hid: in some frame
-        the ray to the cell's floor ends, in front of it, on the robot (a
-        depth point within ROBOT_NEAR of its surface at that frame's joints),
-        and in no frame on anything else."""
-        robot = np.zeros(self.carved.shape, bool)
-        other = np.zeros(self.carved.shape, bool)
-        iy, ix = np.nonzero(self.carved)
-        if len(ix) == 0:
-            return robot
-        P = np.c_[X[iy, ix], Y[iy, ix], self.support[iy, ix]]
-        for f in self.frames:
-            uv, d = f.project(P)
-            h, w = f.depth.shape
-            u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
-            ok = (d > 0.05) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
-            meas = np.full(len(P), np.nan)
-            meas[ok] = f.depth[v[ok], u[ok]]
-            with np.errstate(invalid="ignore"):
-                front = np.nonzero(meas < d - FREE_EPS)[0]
-            if len(front) == 0:
-                continue
-            if f.q is None:
-                other[iy[front], ix[front]] = True
-                continue
-            # The measured point on the same ray (depth is along the view).
-            cam = f.T_world_cam[:3, 3]
-            Q = cam + (P[front] - cam) * (meas[front] / d[front])[:, None]
-            on_robot = near_robot(Q, f.q, self.cell, dist=ROBOT_NEAR)
-            robot[iy[front[on_robot]], ix[front[on_robot]]] = True
-            other[iy[front[~on_robot]], ix[front[~on_robot]]] = True
-        return robot & ~other
+    def _robot_pixels(self, f):
+        """Which pixels of frame f show the robot (None without joints):
+        depth points within ROBOT_NEAR of its surface at f.q, and pixels
+        without depth within ROBOT_SHADOW_PX of those (the stereo camera
+        measures nothing in a band beside a near surface)."""
+        if f.q is None:
+            return None
+        valid = np.isfinite(f.depth) & (f.depth > 0)
+        m = np.zeros(f.depth.shape, np.uint8)
+        m[valid] = near_robot(f.points_world(), f.q, self.cell, dist=ROBOT_NEAR)
+        k = 2 * ROBOT_SHADOW_PX + 1
+        shadow = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
+        return (m > 0) | (shadow & ~valid)
 
     def _below_held(self, H, held_box):
         """The held item was where its box is when each frame was taken, so
@@ -343,7 +420,7 @@ class DepthWorld:
     def _mask_cells(self, det):
         """Cells under the points of a detection's mask (shrunk by a few
         pixels: depth at an item's silhouette is smeared along the ray)."""
-        m = np.zeros(self.H.shape, bool)
+        m = np.zeros((self.ny, self.nx), bool)
         if det.mask is not None and det.frame is not None:
             mask = det.mask
             k = self.mask_erode_px
@@ -536,24 +613,40 @@ class DepthWorld:
         return bool(np.all(V[jj.ravel()[near], ii.ravel()[near]] >= height))
 
     def blobs(self, min_cells=32):
-        """The unrecognised occupied cells as obstacles (for logs and
-        pictures), without the space out of every view (the map's border)."""
-        occ = (self.occupied & ~self.labelled & ~self.blind).astype(np.uint8)
-        n, lab = cv2.connectedComponents(occ, connectivity=8)
+        """The unrecognised occupied cells as obstacles (for the logs, the
+        pictures and MoveIt's boxes), without the space out of every view
+        (the map's border). Each patch of at least `min_cells` is split into
+        layers LAYER tall: the first as wide as the patch and as high as its
+        cells reach up to LAYER, each next one only as wide as the cells
+        that reach above the layer below. So a few tall cells at the edge of
+        a low patch (a cable on the board) do not make the whole patch tall."""
+        occ = self.occupied & ~self.labelled & ~self.blind
+        n, lab = cv2.connectedComponents(occ.astype(np.uint8), connectivity=8)
         X, Y = self.centres()
+        rel = self.H - self.support
         out = []
-        for i in range(1, n):
-            cells = lab == i
-            if cells.sum() < min_cells:
-                continue
+
+        def add(cells, patch, layer):
+            cap = (layer + 1) * LAYER
             cx, cy = X[cells], Y[cells]
             h = CELL / 2
             pts = np.concatenate([np.c_[cx - h, cy - h], np.c_[cx + h, cy - h], np.c_[cx + h, cy + h],
                                   np.c_[cx - h, cy + h]])
             hull = cv2.convexHull(pts.astype(np.float32)).reshape(-1, 2).astype(float)
             in_basket = self.support[cells].mean() > self.table_z + 1e-6
-            out.append(Obstacle(hull, float(self.H[cells].max()), "basket" if in_basket else "table",
-                                unseen=bool(self.carved[cells].mean() > 0.5)))
+            top = float((self.support[cells] + np.minimum(rel[cells], cap)).max())
+            out.append(Obstacle(hull, top, "basket" if in_basket else "table",
+                                unseen=bool(self.carved[cells].mean() > 0.5), patch=patch, layer=layer))
+            higher = cells & (rel > cap + 1e-6)
+            if higher.any():
+                m, sub = cv2.connectedComponents(higher.astype(np.uint8), connectivity=8)
+                for j in range(1, m):
+                    add(sub == j, patch, layer + 1)
+
+        for i in range(1, n):
+            cells = lab == i
+            if cells.sum() >= min_cells:
+                add(cells, i, 0)
         return out
 
 

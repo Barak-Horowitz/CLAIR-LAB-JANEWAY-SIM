@@ -262,8 +262,9 @@ def draw_perception(frame, scene, items, basket, table_z, title, sub=None):
             vis[m] = (0.5 * vis[m] + 0.5 * np.array(col)).astype(np.uint8)
             cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(vis, cnts, -1, col, 2)
-    for o in getattr(scene, "obstacles", []) or []:
-        P = np.c_[o.polygon, np.full(len(o.polygon), o.z_top)]
+    from .obstacles import patches
+    for o, top in patches(getattr(scene, "obstacles", []) or []):
+        P = np.c_[o.polygon, np.full(len(o.polygon), top)]
         polyline(vis, frame, P, (200, 60, 170) if o.unseen else RED, 2)
     if scene.basket_xy is not None:
         polyline(vis, frame, circle3d(scene.basket_xy, basket.r_top, table_z + basket.height), ORANGE, 2)

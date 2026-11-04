@@ -47,6 +47,7 @@ from ..toolkit import ActionError, box_in_world, fk, show_detections, show_masks
 from . import annotate
 from .depth_world import DepthWorld
 from .drop import drop_spots
+from .obstacles import patches
 from .views import hand_eye
 
 
@@ -357,12 +358,12 @@ class ActionExecutive:
         self.log(f"  found {len(found)} items in {time.time() - t0:.1f} s: {', '.join(found)}"
                  + (f"; not found: {', '.join(scene.missing([i for i in self.items if i not in exclude]))}"
                     if len(found) < len(self.items) - len(exclude) else "")
-                 + (f"; {len(scene.obstacles)} unknown obstacle(s)" if scene.obstacles else ""))
-        for o in scene.obstacles:
+                 + (f"; {len(patches(scene.obstacles))} unknown obstacle(s)" if scene.obstacles else ""))
+        for o, top in patches(scene.obstacles):
             c = o.polygon.mean(axis=0)
             self.log(f"    {'unseen space' if o.unseen else 'unknown obstacle'} at ({c[0]:.3f}, {c[1]:.3f}), "
                      f"{np.ptp(o.polygon[:, 0]) * 100:.0f} x {np.ptp(o.polygon[:, 1]) * 100:.0f} cm, "
-                     f"{o.z_top * 100:.0f} cm high, on the {o.support}")
+                     f"{top * 100:.0f} cm high, on the {o.support}")
         # The new view, annotated (a put then also shows its plan).
         self.publish_detections(frame, scene, f"view {k + 1}: SAM 3 + depth")
         self.save_scene(scene, "survey")
@@ -402,12 +403,27 @@ class ActionExecutive:
         else:
             grow = int(round(frame.K[0, 0] * 0.005 / max(0.2, float(np.nanmedian(frame.depth)))))
             m = cv2.dilate(m.astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8)) > 0
-        others = np.zeros(m.shape, np.uint8)
+        m &= ~self._near_others(frame, scene, item)
+        return m & (height_image(frame) > self.table_z + 0.005)
+
+    def depthless_mask(self, frame, scene, item):
+        """For a known heuristic (the exercise's state_estimation.unseen_top),
+        not the general grasp: the pixels of `item`'s SAM 3 mask in `frame`
+        without depth, not within 3 pixels of other items' masks (none
+        without a mask of it there)."""
+        d = scene.detections[item]
+        if d.frame is not frame:
+            return np.zeros(frame.depth.shape, bool)
+        return d.mask & ~(np.isfinite(frame.depth) & (frame.depth > 0)) & ~self._near_others(frame, scene, item)
+
+    @staticmethod
+    def _near_others(frame, scene, item):
+        """The pixels within 3 pixels of the masks of items other than `item` in `frame`."""
+        others = np.zeros(frame.depth.shape, np.uint8)
         for k, o in scene.detections.items():
             if k != item and o.frame is frame:
                 others |= o.mask.astype(np.uint8)
-        m &= ~(cv2.dilate(others, np.ones((7, 7), np.uint8)) > 0)
-        return m & (height_image(frame) > self.table_z + 0.005)
+        return cv2.dilate(others, np.ones((7, 7), np.uint8)) > 0
 
     def map_depth(self, scene, frames, held=None):
         """scene.depth: the obstacle model from these frames (depth_world.py)."""

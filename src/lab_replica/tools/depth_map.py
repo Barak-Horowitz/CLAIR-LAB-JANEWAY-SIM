@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..
 
 from lab_replica import config, objects  # noqa: E402
 from lab_replica.autonomy.depth_world import DepthWorld  # noqa: E402
-from lab_replica.autonomy.obstacles import PerceivedPickPlace  # noqa: E402
+from lab_replica.autonomy.obstacles import PerceivedPickPlace, patches  # noqa: E402
 from lab_replica.perception.rgbd import Frame  # noqa: E402
 from lab_replica.perception.scene import ScenePerception, draw, load_perception_config  # noqa: E402
 from lab_replica.planning.motion import PlanError  # noqa: E402
@@ -59,10 +59,10 @@ def main():
     cv2.imwrite(args.out, depth.image())
     cv2.imwrite(os.path.splitext(args.out)[0] + "_sam.jpg", draw(frames[0], scene.detections, scene.basket_xy))
     print(f"wrote {args.out}")
-    for o in depth.blobs():
+    for o, top in patches(depth.blobs()):
         c = o.polygon.mean(axis=0)
         print(f"  {'unseen space' if o.unseen else 'unrecognised'} at ({c[0]:.3f}, {c[1]:.3f}), "
-              f"{o.z_top * 100:.0f} cm high")
+              f"{top * 100:.0f} cm high")
     if args.pick:
         sk = PerceivedPickPlace(cell, items, basket, basket_xy=scene.basket_xy, depth=depth)
         world = scene.world()

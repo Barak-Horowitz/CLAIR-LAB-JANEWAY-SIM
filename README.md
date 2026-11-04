@@ -108,6 +108,7 @@ linked, so editing them needs no new build).
 | | `fuse_views` | the items found in several images to one estimate per item | every look |
 | | `grasp_in_image` | top-down grasps proposed in the image: a pixel and a closing direction | `(pick-up X)` |
 | | `grasp_pose` | a grasp in the image to the gripper's 3D pose and opening | `(pick-up X)` |
+| | `model_top`, `unseen_top` | **known heuristics, not general**: for an item whose top the depth does not see (the dark blue cup's rim), the top of its fitted model, and its pixels without depth taken for its top. Only as right as the item's model and resting pose | `(pick-up X)` |
 | `motion_planning.py` | `choose_solution` | of the inverse kinematics solutions, the nearest to the arm's configuration | every motion |
 | | `camera_to_gripper`, `held_box` | frames: the gripper pose for a camera pose; the held item's box in the gripper's frame | |
 | | `joint_line`, `straight_path`, `plan_path` | the straight line in joint space when nothing is in its way; else straight up first, then the line; else MoveIt's planner | every motion |

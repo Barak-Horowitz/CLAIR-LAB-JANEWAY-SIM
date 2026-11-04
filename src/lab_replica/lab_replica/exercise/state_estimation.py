@@ -135,6 +135,7 @@ def estimate_placement(item, pts, around, table_z, basket=None, basket_xy=None):
     pts = np.asarray(pts, float)
     if len(pts) < 30:
         return None
+    mine = pts          # all of the mask's points, those seen inside a cup or a roll too
     support, z_floor = "table", table_z
     if basket is not None and basket_xy is not None:
         c = np.median(pts[:, :2], axis=0)
@@ -151,7 +152,7 @@ def estimate_placement(item, pts, around, table_z, basket=None, basket_xy=None):
     best = None
     for rest in item.spec["stable_poses"]:
         z_support = z_floor if support == "table" else max(z_floor, top_abs - item.poses[rest].top)
-        cost, x, y, yaw = fit_pose(item, rest, around, z_support, centre)
+        cost, x, y, yaw = fit_pose(item, rest, around, z_support, centre, mine)
         if best is None or cost < best[0]:
             best = (cost, rest, x, y, yaw, z_support)
     _, rest, x, y, yaw, z_support = best
@@ -193,21 +194,28 @@ def height_map(pts, z_support, cell):
     return ((ij[last] + 0.5) * cell).astype(np.float32), (z[last] - z_support).astype(np.float32)
 
 
-def pose_cost(model, cells, heights, x, y, yaw):
+def pose_cost(model, cells, heights, x, y, yaw, inside=None):
     """How badly the model, at (x[k], y[k]) turned by yaw, explains the
     points' heights: per pose k, the mean over the cells of the squared
     difference between the points' height and the model's there, at most
     TRUNCATE (a cell may hold bits of something else), and weighted by
-    BELOW_WEIGHT where the model is the higher. Returns (K,).
+    BELOW_WEIGHT where the model is the higher. A cell of the item's own
+    mask (`inside`, (N,) bool) the model does not cover costs the most,
+    TRUNCATE squared, whatever its height: the bottom of a cup seen from
+    above is as low as the table, but it is the cup. Returns (K,).
 
     model      toolkit.model_height_map(item, rest): model.at(u, v), the
                heights at points (u, v) of the item's rested frame"""
     c, s = math.cos(yaw), math.sin(yaw)
     dx = cells[None, :, 0] - np.asarray(x, np.float32)[:, None]
     dy = cells[None, :, 1] - np.asarray(y, np.float32)[:, None]
-    r = heights[None] - model.at(c * dx + s * dy, -s * dx + c * dy)      # cells into the rested frame
+    m = model.at(c * dx + s * dy, -s * dx + c * dy)      # cells into the rested frame
+    r = heights[None] - m
     w = np.where(r > 0, np.float32(1.0), np.float32(BELOW_WEIGHT))
-    return (w * np.minimum(r * r, np.float32(TRUNCATE ** 2))).mean(axis=1)
+    cost = w * np.minimum(r * r, np.float32(TRUNCATE ** 2))
+    if inside is not None:
+        cost = np.where(inside[None] & (m <= 0), np.float32(TRUNCATE ** 2), cost)
+    return cost.mean(axis=1)
 
 
 # The search of fit_pose, coarse to fine. Per stage: the cell of the points'
@@ -219,22 +227,28 @@ SEARCH = [(0.006, 10.0, 0.006, 180.0, 0.030, 6),
           (0.002, 0.5, 0.001, 2.0, 0.002, 1)]
 
 
-def fit_pose(item, rest, around, z_support, centre):
+def fit_pose(item, rest, around, z_support, centre, mine=None):
     """(cost, x, y, yaw): the pose of `item` resting as `rest` on a support
     at z_support whose model best explains the heights of the points
     `around` it, near `centre` (the middle of its mask): every pose on a
-    grid, coarse to fine (SEARCH). Symmetric items (a cube, a can standing)
-    fit equally well at several yaws: any of them is right."""
+    grid, coarse to fine (SEARCH). The model must cover the cells of the
+    points `mine` (its mask's; None: no mask). Symmetric items (a cube, a
+    can standing) fit equally well at several yaws: any of them is right."""
     model = model_height_map(item, rest, MAP_CELL)
     kept = [(np.inf, centre[0], centre[1], 0.0)]
     for cell, yaw_step, step, yaw_span, span, n_keep in SEARCH:
         cells, heights = height_map(around, z_support, cell)
+        inside = None
+        if mine is not None and len(mine):
+            key = lambda ij: ij[:, 0] * 1_000_003 + ij[:, 1]
+            inside = np.isin(key(np.floor(cells / cell).astype(np.int64)),
+                             key(np.floor(np.asarray(mine)[:, :2] / cell).astype(np.int64)))
         g = np.arange(-span, span + 1e-9, step)
         gx, gy = [a.ravel() for a in np.meshgrid(g, g)]
         found = []
         for _, x0, y0, yaw0 in kept:
             for yaw in yaw0 + np.radians(np.arange(-yaw_span, yaw_span + 1e-9, yaw_step)):
-                cost = pose_cost(model, cells, heights, x0 + gx, y0 + gy, yaw)
+                cost = pose_cost(model, cells, heights, x0 + gx, y0 + gy, yaw, inside)
                 k = int(np.argmin(cost))
                 found.append((float(cost[k]), x0 + gx[k], y0 + gy[k], yaw))
         kept = sorted(found, key=lambda t: t[0])[:n_keep]
@@ -298,14 +312,38 @@ ROUND_ASPECT = 1.25     # a top this little longer than wide is not elongated
 SQUARE_FILL = 0.83      # a top that fills this much of its rectangle is square (a disk fills pi / 4)
 
 
-def grasp_in_image(frame, mask):
+def _top(frame, mask, assumed_top=None):
+    """The top of the item whose mask this is, as the camera saw it, or None
+    without enough depth in the mask: (d, near, top, z_seen)
+
+    d        the mask's depth (NaN elsewhere and where unknown)
+    near     the depth of the item's top (the mask's nearest, robustly)
+    top      the pixels of the top: the mask's within GRASP_BAND of `near`,
+             and those of `assumed_top`
+    z_seen   the world z of the highest of the mask's points with depth"""
+    known = np.isfinite(frame.depth) & (frame.depth > 0)
+    d = np.where(mask & known, frame.depth, np.nan)
+    if np.count_nonzero(np.isfinite(d)) < 30:
+        return None
+    near = float(np.nanpercentile(d, 3))
+    vv, uu = np.nonzero(np.isfinite(d))
+    z_seen = float(np.percentile(pixels_to_world(uu, vv, d[vv, uu], frame.K, frame.T_world_cam)[:, 2], 97))
+    top = np.isfinite(d) & (d < near + GRASP_BAND)
+    if assumed_top is not None:
+        top |= assumed_top
+    return d, near, top, z_seen
+
+
+def grasp_in_image(frame, mask, assumed_top=None):
     """Top-down grasps of the item whose mask this is, in the image: each
     the pixel the fingers close around and the direction they close along.
     A list of ImageGrasp, best first ([] without enough depth in the mask).
 
-    frame  the rgbd.Frame (.rgb, .depth in metres along the view, NaN where
-           unknown, .K, .T_world_cam), taken looking straight down
-    mask   the item's boolean mask in that frame
+    frame        the rgbd.Frame (.rgb, .depth in metres along the view, NaN
+                 where unknown, .K, .T_world_cam), taken looking straight down
+    mask         the item's boolean mask in that frame
+    assumed_top  pixels without depth to take for the item's top (None:
+                 none); see the known heuristics below (unseen_top)
 
     The fingers close on the top of the item: the pixels of the mask that
     are nearest to the camera, around their centre.
@@ -317,11 +355,10 @@ def grasp_in_image(frame, mask):
         keeps the fingers off the mug's handle, then turned in steps of
         22.5 degrees (only up to 45 degrees when the whole mask is
         elongated: the mug's handle)."""
-    d = np.where(mask & np.isfinite(frame.depth) & (frame.depth > 0), frame.depth, np.nan)
-    if np.count_nonzero(np.isfinite(d)) < 30:
+    seen = _top(frame, mask, assumed_top)
+    if seen is None:
         return []
-    near = np.nanpercentile(d, 3)
-    top = np.isfinite(d) & (d < near + GRASP_BAND)
+    top = seen[2]
     vv, uu = np.nonzero(top)
     pts = np.stack([uu, vv], axis=1).astype(np.float32)
     (cu, cv), (w, h), ang = cv2.minAreaRect(pts)
@@ -333,7 +370,8 @@ def grasp_in_image(frame, mask):
     elif cv2.contourArea(cv2.convexHull(pts)) >= SQUARE_FILL * w * h:
         angles = [across, across + math.pi / 2]
     else:
-        va, ua = np.nonzero(mask)
+        whole = mask if assumed_top is None else mask | assumed_top
+        va, ua = np.nonzero(whole)
         _, (W, H), A = cv2.minAreaRect(np.stack([ua, va], axis=1).astype(np.float32))
         across = math.radians(A) + (math.pi / 2 if W > H else 0.0)
         steps = [0, 1, -1, 2, -2] if max(W, H) >= 1.15 * min(W, H) else [0, 1, -1, 2, -2, 3, -3, 4]
@@ -345,7 +383,7 @@ TIP_CLEARANCE = 0.008   # the fingertips stay this far above the table
 KNUCKLE_MARGIN = 0.004  # the item's top stays this far below the knuckles
 
 
-def grasp_pose(frame, image_grasp, mask, table_z):
+def grasp_pose(frame, image_grasp, mask, table_z, assumed_top=None, top_z=None):
     """The 3D grasp for a grasp in the image: a Grasp with the pose of the
     gripper's mounting face (rg6_base_link) at the grasp, the item's width
     between the pads and the fingertips' height.
@@ -357,12 +395,16 @@ def grasp_pose(frame, image_grasp, mask, table_z):
     rg6.free_height(width)), but not lower than TIP_CLEARANCE above the
     table. The width is how far the item's points between the fingertips
     and its top extend along the closing direction. The gripper points
-    straight down, its fingers closing along its y axis."""
+    straight down, its fingers closing along its y axis.
+
+    assumed_top  pixels without depth to take for the item's top, at its
+                 depth (None: none); see the known heuristics (unseen_top)
+    top_z        the item's top (world z) when known otherwise (None: the
+                 depth's); the knuckles clear the higher of the two. See
+                 the known heuristics (model_top)"""
     g = image_grasp
-    d = np.where(mask & np.isfinite(frame.depth) & (frame.depth > 0), frame.depth, np.nan)
-    near = np.nanpercentile(d, 3)
-    top = np.isfinite(d) & (d < near + GRASP_BAND)
-    z_top_depth = float(np.nanmedian(d[top]))
+    d, near, top, z_seen = _top(frame, mask, assumed_top)
+    z_top_depth = float(np.nanmedian(d[top & np.isfinite(d)]))
     du, dv = math.cos(g.angle), math.sin(g.angle)
     r = max(g.width_px / 2, 5.0)
     P = pixels_to_world([g.u, g.u - r * du, g.u + r * du], [g.v, g.v - r * dv, g.v + r * dv],
@@ -371,10 +413,13 @@ def grasp_pose(frame, image_grasp, mask, table_z):
     axis = P[2, :2] - P[1, :2]
     closing = math.atan2(axis[1], axis[0])
     n = np.array([math.cos(closing), math.sin(closing)])
-    # The item's 3D points, and how far they extend along the closing direction.
+    # The item's 3D points (those assumed to be its top at the top's
+    # depth), and how far they extend along the closing direction.
     vv, uu = np.nonzero(np.isfinite(d))
     Q = pixels_to_world(uu, vv, d[vv, uu], frame.K, frame.T_world_cam)
-    z_top = float(np.percentile(Q[:, 2], 97))
+    if assumed_top is not None and assumed_top.any():
+        vn, un = np.nonzero(assumed_top)
+        Q = np.vstack([Q, pixels_to_world(un, vn, np.full(len(un), near), frame.K, frame.T_world_cam)])
 
     def extent(z_min):
         t = (Q[Q[:, 2] >= z_min, :2] - centre[:2]) @ n
@@ -384,7 +429,8 @@ def grasp_pose(frame, image_grasp, mask, table_z):
     # First the width of the top, then the width between the fingertips'
     # height and the top (the pads close there: a can lying down is wider
     # below its top).
-    width, _ = extent(z_top - GRASP_BAND)
+    width, _ = extent(z_seen - GRASP_BAND)
+    z_top = z_seen if top_z is None else max(z_seen, float(top_z))
     tips = max(table_z + TIP_CLEARANCE, z_top - rg6.free_height(width) + KNUCKLE_MARGIN)
     width, mid = extent(tips)
     tips = max(table_z + TIP_CLEARANCE, z_top - rg6.free_height(width) + KNUCKLE_MARGIN)
@@ -392,3 +438,51 @@ def grasp_pose(frame, image_grasp, mask, table_z):
     yaw = wrap(closing - math.pi / 2)          # the gripper's x axis; the fingers close along its y axis
     pose = gripper_pose(centre[0], centre[1], tips + rg6.depth_from_width(width), yaw)
     return Grasp(pose=pose, width=width, tips_z=float(tips), top_z=z_top)
+
+
+# ---- known heuristics (not general) -------------------------------------------------------
+#
+# Workarounds for an item the depth camera barely sees: the blue cup is dark
+# navy (it looks black) and shows no depth on its rim or outer wall; seen
+# from above, its depth is its inside bottom and a crescent of its inner
+# wall (2026-11-02). They guess what the camera did not measure, from the
+# item's model, so they are only as right as the model and its resting pose:
+#   * an item resting in a pose its model does not list (the cup on its
+#     side) gets the height of a pose it is not in;
+#   * an item added with new-item: is measured with the same depth camera,
+#     so a dark one gets a model too short for these to notice anything.
+# The general way would fit the model's outline to the mask (which does not
+# need depth) and look again from another view when depth and model
+# disagree. Until then the skills use these, and they stay out of the
+# functions above, which work for items the depth camera sees.
+
+UNSEEN_TOP = 0.008      # depth this far below the model's top has not seen the top (from real frames:
+                        # solid items <= 7 mm; the cup and the mug, rim missed, 11-25 mm)
+
+
+def model_top(item, placement):
+    """HEURISTIC: the item's top (world z) from its model resting as
+    `placement`, for grasp_pose(top_z=...): the knuckles clear it even where
+    the depth did not see it (the cup's dark rim, 104-108 mm seen of 120).
+    Wrong when the item rests in a pose its model does not list, or its model
+    is too short."""
+    return placement.z_support + item.poses[placement.rest].top
+
+
+def unseen_top(frame, mask, depthless, top_z):
+    """HEURISTIC: the pixels without depth to take for the item's top
+    (assumed_top of grasp_in_image and grasp_pose), or None.
+
+    depthless  pixels of the item without depth (its SAM 3 mask's)
+    top_z      the item's top (model_top)
+
+    Only when the depth did not see the top: the highest of the mask's points
+    is more than UNSEEN_TOP below top_z. Then what is left of the top seen
+    may be a crescent (the cup's), which looks elongated and lies off the
+    item's middle; with the depthless pixels the top is whole again. When
+    the top was seen they are left out: pixels without depth along the edge
+    of a tall part (the spray bottle's head) are not its top."""
+    seen = _top(frame, mask)
+    if seen is None or top_z - seen[3] <= UNSEEN_TOP or not depthless.any():
+        return None
+    return depthless

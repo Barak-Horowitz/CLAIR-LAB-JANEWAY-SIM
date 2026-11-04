@@ -42,6 +42,9 @@ The robot (autonomy/executive.py):
                                     `item`'s estimate comes from
     robot.grasp_mask(frame, scene, item)
                                     the pixels of `item` in `frame` to propose a grasp on
+    robot.depthless_mask(frame, scene, item)
+                                    the pixels of `item`'s SAM 3 mask in `frame` without depth (for
+                                    the known heuristic state_estimation.unseen_top)
     robot.set_obstacles(scene, exclude=())
                                     MoveIt's planning scene: the table, the wall and what `scene`
                                     saw (scene_obstacles), without the items in `exclude`
@@ -104,10 +107,15 @@ def pick_up(robot, item):
     robot.phase(f"finding a grasp of {item}")
     frame = robot.best_frame(scene, item)
     mask = robot.grasp_mask(frame, scene, item)
-    image_grasps = se.grasp_in_image(frame, mask)
+    # Known heuristics, not general (state_estimation.py): for an item whose
+    # top the depth does not see (the dark blue cup's rim), its fitted
+    # model's top, and its pixels without depth taken for its top.
+    top_z = se.model_top(robot.items[item], p)
+    assumed_top = se.unseen_top(frame, mask, robot.depthless_mask(frame, scene, item), top_z)
+    image_grasps = se.grasp_in_image(frame, mask, assumed_top)
     if not image_grasps:
         raise ActionError(f"no grasp of {item} in the image: too few depth pixels in its mask")
-    grasps = [se.grasp_pose(frame, g, mask, robot.table_z) for g in image_grasps]
+    grasps = [se.grasp_pose(frame, g, mask, robot.table_z, assumed_top, top_z) for g in image_grasps]
     show_image_grasps(robot, frame, item, mask, image_grasps)
     g = grasps[0]
     robot.log(f"  {len(grasps)} grasp(s); the first across {g.width * 1000:.0f} mm at ({g.pose[0, 3]:.3f}, "
