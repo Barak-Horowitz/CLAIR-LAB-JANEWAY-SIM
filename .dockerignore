@@ -1,0 +1,17 @@
+# Not sent to docker build (docker/Dockerfile). .env holds the Hugging Face
+# token: it must never end up in the image.
+.git
+.env
+.venv/
+build/
+install/
+log/
+runs/
+logs/
+videos/
+recordings/
+third_party/
+*.mp4
+reference/*_image.png
+**/__pycache__
+**/*.pyc
