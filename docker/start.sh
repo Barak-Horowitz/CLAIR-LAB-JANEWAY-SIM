@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # The container's process (docker/Dockerfile): the simulated cell, then the
-# skill server, and web_video_server for the cameras. When one of them stops,
-# the others are stopped and the container exits.
+# skill server (and gazebo_truth_node with FULLY_OBSERVABLE_STATE=true), and
+# web_video_server for the cameras. When one of them stops, the others are
+# stopped and the container exits.
 #
 # Environment:
 #   LAB_SCENE        the scene: a directory name in problems/, problems_tamp/ or
 #                    problems_gen/ (default all_on_table: every item on the table)
 #   LAB_GUI          true: also the Gazebo window (needs DISPLAY; default false)
+#   FULLY_OBSERVABLE_STATE  true: also gazebo_truth_node, the true state on /sim/truth (default false)
 #   LAB_SIM_TIMEOUT  seconds to wait for the cell to come up (default 600)
 #   HF_TOKEN         for the skill server's first download of SAM 3
 
@@ -18,6 +20,7 @@ source /ws/.venv/bin/activate
 
 scene=${LAB_SCENE:-all_on_table}
 gui=${LAB_GUI:-false}
+fully_observable=${FULLY_OBSERVABLE_STATE:-false}
 timeout=${LAB_SIM_TIMEOUT:-600}
 sim_log=/tmp/sim.log
 pids=()
@@ -29,7 +32,7 @@ stop_all() {
 }
 trap 'stop_all; exit 0' TERM INT
 
-echo "[start.sh] scene $scene, gui $gui, ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
+echo "[start.sh] scene $scene, gui $gui, fully observable state $fully_observable, ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
 ros2 launch lab_replica sim.launch.py problem:="$scene" gui:="$gui" > >(tee "$sim_log") 2>&1 &
 pids+=($!)
 
@@ -55,6 +58,10 @@ for ((t = 0; ; t++)); do
 done
 echo "[start.sh] the cell is up after ${t} s"
 
+if [ "$fully_observable" = true ]; then
+    ros2 run lab_truth gazebo_truth_node &
+    pids+=($!)
+fi
 ros2 run lab_replica skill_server.py --sim &
 pids+=($!)
 
