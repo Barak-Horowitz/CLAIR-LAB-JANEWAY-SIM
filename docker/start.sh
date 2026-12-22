@@ -33,6 +33,8 @@ stop_all() {
 trap 'stop_all; exit 0' TERM INT
 
 echo "[start.sh] scene $scene, gui $gui, fully observable state $fully_observable, ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
+# A restarted container keeps the last run's log, whose "RG6 driver ready" would end the wait below at once.
+rm -f "$sim_log"
 ros2 launch lab_replica sim.launch.py problem:="$scene" gui:="$gui" > >(tee "$sim_log") 2>&1 &
 pids+=($!)
 
