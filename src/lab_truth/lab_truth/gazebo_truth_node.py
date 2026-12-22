@@ -31,6 +31,9 @@ from lab_replica.tamp.sim_truth import SimTruth
 PLAN_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                       reliability=ReliabilityPolicy.RELIABLE)
 
+# SimTruth's inputs: its reader is created once Gazebo publishes them all.
+GAZEBO_TOPICS = ("/lab/model_poses", "/joint_states", "/rg6/grip_detected")
+
 
 def variable_value(variable, values, facts):
     obj, pred = variable.lower().split(".", 1)
@@ -51,9 +54,7 @@ class GazeboTruthNode(Node):
         self.lock = threading.Lock()
         self.features = None
         self.failed = False
-        # facts() spins SimTruth's node for about 1 s, so it gets a node of its own,
-        # read in a worker thread.
-        self.truth = SimTruth(rclpy.create_node("gazebo_truth_reader"))
+        self.truth = None
         threading.Thread(target=self._run, daemon=True).start()
 
     def _on_plan(self, msg):
@@ -69,6 +70,12 @@ class GazeboTruthNode(Node):
     def _run(self):
         log = self.get_logger()
         try:
+            while rclpy.ok() and not all(self.count_publishers(t) for t in GAZEBO_TOPICS):
+                log.info("waiting for Gazebo", throttle_duration_sec=10.0)
+                time.sleep(0.5)
+            # facts() spins SimTruth's node for about 1 s, so it gets a node of its own,
+            # read in this worker thread.
+            self.truth = SimTruth(rclpy.create_node("gazebo_truth_reader"))
             while rclpy.ok() and not self.truth.available():
                 log.info("waiting for Gazebo's poses and the joint states", throttle_duration_sec=10.0)
             last, last_time = None, 0.0
