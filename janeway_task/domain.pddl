@@ -11,7 +11,7 @@
     ;uncontrollable
     (:durative-action pick-up
         :parameters (?r - robot ?i - item)
-        :duration (and (>= ?duration 1) (<= ?duration 100))
+        :duration (and (>= ?duration 1) (<= ?duration 1000))
         :condition (and
             (at start (on-table ?i))
             (at start (robot-gripper-empty ?r))
@@ -26,7 +26,7 @@
     ;uncontrollable
     (:durative-action put-on-table
         :parameters (?r - robot ?i - item)
-        :duration (and (>= ?duration 1) (<= ?duration 100))
+        :duration (and (>= ?duration 1) (<= ?duration 1000))
         :condition (and
             (at start (robot-gripping ?i))
         )
@@ -40,7 +40,7 @@
     ;uncontrollable
     (:durative-action put-in-basket
         :parameters (?r - robot ?i - item)
-        :duration (and (>= ?duration 1) (<= ?duration 100))
+        :duration (and (>= ?duration 1) (<= ?duration 1000))
         :condition (and
             (at start (robot-gripping ?i))
         )
